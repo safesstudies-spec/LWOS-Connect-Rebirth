@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="lwos_ink">#101522</color>
+    <color name="lwos_night">#151D2D</color>
+    <color name="lwos_surface">#1D293B</color>
+    <color name="lwos_surface_high">#26364B</color>
+    <color name="lwos_cyan">#61D9E8</color>
+    <color name="lwos_blue">#729BFF</color>
+    <color name="lwos_violet">#A68BFF</color>
+    <color name="lwos_text">#F3F6FC</color>
+    <color name="lwos_muted">#A8B4C7</color>
+    <color name="lwos_outline">#34445C</color>
+    <color name="lwos_success">#67D7A2</color>
+    <color name="lwos_warning">#F3C879</color>
+</resources>
