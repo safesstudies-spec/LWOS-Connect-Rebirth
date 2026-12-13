@@ -54,14 +54,16 @@ data class ContinuityMessage(
     val deviceId: String? = null,
     val epochMs: Long? = null,
 
-    // Present when type == PAIR_REQUEST (identity of the device asking to
-    // pair) AND when type == PAIR_RESPONSE (identity of the device that's
-    // accepting — pairing only becomes mutual because BOTH messages carry
-    // a full identity, so whichever side receives either one can trust
-    // the sender back. See ContinuityService.handleIncomingMessage.)
+    // Identity fields for pairing requests and responses. The QR token
+    // authorizes the initial Android -> Linux request; the response carries
+    // the Linux identity back so Android can persist the same trusted peer.
     val deviceName: String? = null,
     val deviceType: String? = null, // "PHONE" | "TABLET" | "PC"
-    val pairingCode: String? = null,
+    // One-time secret carried only inside the locally displayed pairing QR.
+    val pairingToken: String? = null,
+    // Random short-lived identifier for the three-message QR handshake.
+    val pairingSessionId: String? = null,
+    val reason: String? = null,
 
     // Present when type == CLIPBOARD_SYNC
     val clipboardText: String? = null,
@@ -89,6 +91,8 @@ data class ContinuityMessage(
         HEARTBEAT,
         PAIR_REQUEST,
         PAIR_RESPONSE,
+        PAIR_CONFIRM,
+        PAIR_COMPLETE,
         CLIPBOARD_SYNC,
         NOTIFICATION_MIRROR,
         SHORTCUT_TRIGGER
@@ -104,13 +108,13 @@ data class ContinuityMessage(
         fun heartbeat(deviceId: String, epochMs: Long) =
             ContinuityMessage(type = MessageType.HEARTBEAT, deviceId = deviceId, epochMs = epochMs)
 
-        fun pairRequest(deviceId: String, deviceName: String, deviceType: String, pairingCode: String) =
+        fun pairRequest(deviceId: String, deviceName: String, deviceType: String, pairingToken: String) =
             ContinuityMessage(
                 type = MessageType.PAIR_REQUEST,
                 deviceId = deviceId,
                 deviceName = deviceName,
                 deviceType = deviceType,
-                pairingCode = pairingCode
+                pairingToken = pairingToken
             )
 
         /**
@@ -128,6 +132,10 @@ data class ContinuityMessage(
                 deviceType = deviceType,
                 accepted = accepted
             )
+
+
+        fun pairConfirm(deviceId: String, pairingSessionId: String) =
+            ContinuityMessage(type = MessageType.PAIR_CONFIRM, deviceId = deviceId, pairingSessionId = pairingSessionId)
 
         fun clipboardSync(sourceDeviceId: String, text: String) =
             ContinuityMessage(type = MessageType.CLIPBOARD_SYNC, deviceId = sourceDeviceId, clipboardText = text)

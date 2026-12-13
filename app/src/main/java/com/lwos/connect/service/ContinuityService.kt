@@ -83,6 +83,7 @@ class ContinuityService : Service() {
     val receivedHandoffs = mutableListOf<ContinuityPacket>()
 
     var onDeviceListChanged: (() -> Unit)? = null
+    var onPairingStatus: ((String) -> Unit)? = null
     var onHandoffReceived: ((ContinuityPacket) -> Unit)? = null
     var onClipboardReceived: ((text: String, fromDeviceName: String) -> Unit)? = null
     var onNotificationReceived: ((appLabel: String, title: String?, text: String?, fromDeviceName: String) -> Unit)? = null
@@ -305,21 +306,26 @@ class ContinuityService : Service() {
         )
     }
 
-    fun pair(device: DiscoveredDevice, pairingCode: String) {
+    fun pair(device: DiscoveredDevice, pairingToken: String) {
         val request = ContinuityMessage.pairRequest(
             deviceId = localDeviceId(),
             deviceName = Build.MODEL ?: "LWOS Device",
             deviceType = DeviceType.PHONE.name,
-            pairingCode = pairingCode
+            pairingToken = pairingToken
         )
         scope.launch {
-            if (device.host != null && device.port != null) {
-                ContinuityClient.send(device.host, device.port, request)
-            } else if (device.bluetoothAddress != null) {
-                kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    connectBluetooth(device)?.send(request)
-                }
+            onPairingStatus?.invoke("Sending pairing request to ${device.deviceName}…")
+            val sent = try {
+                if (device.host != null && device.port != null) {
+                    ContinuityClient.send(device.host, device.port, request)
+                } else if (device.bluetoothAddress != null) {
+                    kotlinx.coroutines.withContext(Dispatchers.IO) { connectBluetooth(device)?.send(request) == true }
+                } else false
+            } catch (e: Exception) {
+                onPairingStatus?.invoke("Pairing failed: ${e.message ?: "connection error"}")
+                false
             }
+            if (!sent) onPairingStatus?.invoke("Could not reach ${device.deviceName}. Check Wi-Fi and firewall, then try again.")
         }
     }
 
@@ -474,34 +480,50 @@ class ContinuityService : Service() {
             }
 
             ContinuityMessage.MessageType.PAIR_REQUEST -> {
-                // Trust the requester, AND send our own identity back so
-                // pairing becomes mutual. Before this fix, only the
-                // receiving side ever trusted anyone — the device that
-                // tapped "Pair" never got trusted back, so it still
-                // showed the peer as a stranger afterwards. That's what
-                // made pairing look broken even when it had "worked".
-                val deviceId = message.deviceId ?: return
-                val deviceName = message.deviceName ?: deviceId
-                val deviceType = message.deviceType ?: DeviceType.PHONE.name
-                trustStore.trust(TrustedDevice(deviceId, deviceName, deviceType, System.currentTimeMillis()))
-                upgradeDeviceIdentity(origin, deviceId, deviceName, deviceType)
-
-                val response = ContinuityMessage.pairResponse(
-                    deviceId = localDeviceId(),
-                    deviceName = Build.MODEL ?: "LWOS Device",
-                    deviceType = DeviceType.PHONE.name,
-                    accepted = true
-                )
-                reply(response)
+                // Pairing is currently initiated by scanning a one-time QR
+                // invitation shown by the Linux peer. Never auto-trust an
+                // unsolicited request on Android. Android-to-Android
+                // invitations will use the same explicit approval flow later.
+                return
             }
 
             ContinuityMessage.MessageType.PAIR_RESPONSE -> {
-                if (message.accepted != true) return
+                if (message.accepted != true) {
+                    onPairingStatus?.invoke(message.reason ?: "Linux rejected the invitation. Refresh the QR code and try again.")
+                    return
+                }
+                val sessionId = message.pairingSessionId
+                if (sessionId.isNullOrBlank()) {
+                    onPairingStatus?.invoke("Pairing failed: Linux returned an incomplete confirmation response.")
+                    return
+                }
+                onPairingStatus?.invoke("Invitation accepted. Confirming both devices…")
+                val confirm = ContinuityMessage.pairConfirm(localDeviceId(), sessionId)
+                when (origin) {
+                    is MessageOrigin.Lan -> scope.launch {
+                        val sent = ContinuityClient.send(origin.host, ContinuityServer.DEFAULT_PORT, confirm)
+                        if (!sent) onPairingStatus?.invoke("Could not send pairing confirmation. Check that the laptop is still reachable.")
+                    }
+                    is MessageOrigin.Bluetooth -> reply(confirm)
+                }
+            }
+
+            ContinuityMessage.MessageType.PAIR_CONFIRM -> {
+                // Linux-initiated confirmation is not part of the Android QR flow yet.
+                return
+            }
+
+            ContinuityMessage.MessageType.PAIR_COMPLETE -> {
+                if (message.accepted != true) {
+                    onPairingStatus?.invoke(message.reason ?: "Pairing confirmation failed. Scan a fresh QR code.")
+                    return
+                }
                 val deviceId = message.deviceId ?: return
                 val deviceName = message.deviceName ?: deviceId
                 val deviceType = message.deviceType ?: DeviceType.PC.name
                 trustStore.trust(TrustedDevice(deviceId, deviceName, deviceType, System.currentTimeMillis()))
                 upgradeDeviceIdentity(origin, deviceId, deviceName, deviceType)
+                onPairingStatus?.invoke("Paired successfully with $deviceName.")
             }
 
             ContinuityMessage.MessageType.CLIPBOARD_SYNC -> {

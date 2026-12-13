@@ -66,31 +66,15 @@ format.
   pairing handshake. Once paired, the heavy lifting still happens over
   LAN.
 
-### Pairing — now mutual
+### Pairing — QR invitation (initial rebuild)
 
-This is the bug you ran into ("pairing was a process, then nothing
-happened"): the original version only trusted the device that
-*received* the pairing request — the device that tapped "Pair" never
-got trusted back, so nothing ever synced afterward. Fixed:
+1. Start the LWOS Connect desktop service and open **Devices → Show one-time pairing QR**.
+2. On Android, tap **Pair with QR code** and scan the invitation.
+3. The QR contains the desktop LAN endpoint and a random one-time token. The token expires after 10 minutes and is consumed after one successful pairing.
+4. The Linux daemon rejects pairing requests without the active token. Android only saves the Linux device after receiving an accepted `PAIR_RESPONSE`.
+5. Linux trusted device IDs persist under `~/.local/state/lwos-connect/trusted-devices.json`.
 
-1. Discover a device (LAN/mDNS, Bluetooth, or **Add device manually**
-   by IP, since mDNS is unreliable over a phone hotspot).
-2. Tapping an unpaired device sends a `PAIR_REQUEST` with a short code
-   shown on both screens (still a fixed demo code — `482913` — not yet
-   a generated one with explicit confirmation; see roadmap).
-3. Whoever *receives* that request trusts the sender **and** opens a
-   brand-new outbound connection back to send a `PAIR_RESPONSE`
-   carrying its own identity. Every message on this protocol is a
-   short-lived connect → send → close, never a reply on the same
-   socket, so that outbound call-back is the only way the original
-   requester ever learns to trust the other side too.
-4. If you'd already added the device manually (by typing its IP),
-   that temporary entry gets merged onto its real device ID once
-   pairing completes, so it correctly shows as trusted afterward
-   instead of staying stuck as an untrusted manual entry.
-
-Mirrored identically on the Python daemon (`handle_pair_request` /
-`handle_pair_response`).
+This first pairing milestone supports Android → Linux over reachable LAN/Wi-Fi. Bluetooth and USB/ADB pairing, plus Android-to-Android initiation, are not included yet. The current TCP message channel is not end-to-end encrypted; the QR token is an initial pairing gate, not the final security design.
 
 ### The "Continue On" flow
 
@@ -223,7 +207,7 @@ paths on real hardware.
 | Manual IP pairing | Real — the reliable fallback when mDNS is flaky (e.g. phone hotspots) |
 | Wire protocol + socket server/client | Real |
 | Trust store on Android | Real (SharedPreferences-backed) |
-| **Mutual** pairing handshake | Real (fixed this pass — see above) |
+| QR pairing (Android → Linux) | Initial implementation; one-time token, 10-minute expiry |
 | Universal Clipboard (phone/tablet → PC) | Real |
 | Fast File Transfer (phone/tablet → PC) | Real |
 | Notification Mirroring (phone/tablet → PC) | Real (text only) |
@@ -233,8 +217,8 @@ paths on real hardware.
 | USB auto-reconnect (trusted PC resurfaces at `127.0.0.1` on cable plug-in) | Real |
 | Wi-Fi Direct discovery + auto-connect to a trusted peer | Real, but **unverified on real hardware** — written against the documented `WifiP2pManager` API; no physical Wi-Fi Direct radios were available to test against |
 | mDNS advertising on desktop (so the PC reappears automatically over Wi-Fi) | Real, but **unverified at runtime** — needs the optional `zeroconf` package, which could not be installed in the build/test environment for this change (network policy blocked reaching pypi.org); falls back to "Add device manually" if it's missing |
-| Trust store on desktop daemon | **Stubbed** — in-memory, resets on restart |
-| Pairing confirmation UX | **Stubbed** — fixed demo code (`482913`), auto-accepted, no generated code + explicit confirm dialog yet |
+| Trust store on desktop daemon | Persisted locally in `~/.local/state/lwos-connect/trusted-devices.json` |
+| Pairing invitation | One-time QR token; Linux user explicitly opens QR view; no arbitrary request auto-trust |
 | Clipboard/notifications/files **PC → phone** direction | **Not done** — current daemon can receive but has no equivalent of `ContinuityClient`/`FileTransferClient` to initiate a send back |
 | Second Screen — wireless mode | **Not done** — same video pipeline, needs a non-adb transport (LAN) wired in |
 | Second Screen — true extended desktop | **Not done** — needs a virtual X11 output on the PC; mirror only for now |
@@ -330,22 +314,42 @@ features. Short list, roughly by value per effort:
 1. **PC → phone direction** for clipboard/notifications/files — the
    daemon can receive all three but has no equivalent of
    `ContinuityClient`/`FileTransferClient` yet to send back out.
-2. **mDNS advertising from the Python daemon** (via `python-zeroconf`
-   or Avahi) so phones discover the PC the same way they discover each
-   other — no typed-in IPs.
-3. **Wire up real pairing UX** — generate a random code on the
-   initiating device, show it on both screens, require explicit
-   confirmation on the receiving device instead of auto-accept.
+2. **Verify mDNS discovery on real hardware** — the daemon already has
+   optional `zeroconf` advertisement; test it across common Wi-Fi routers
+   and phone hotspots.
+3. **Extend QR pairing** to Bluetooth/USB transports and Android-to-Android
+   initiation, then add cryptographic device identity and encrypted sessions.
 4. **Pick the first real app to support Continue On** (e.g. a browser
    — hand off the open URL + scroll position) so `stateBlob` has a real
    consumer on both ends.
 5. Fold the always-on service into the LWOS Mobile launcher/OS itself,
    per your note about rebuilding the launcher later.
 
-## Design redevelopment — Android + Linux desktop
 
-The current visual direction is **LWOS Aurora**, a hybrid design language combining touch-friendly One UI hierarchy, macOS-style restraint, Fluent-inspired desktop layering and LWOS's own cyan/blue/violet identity. See [`design/DESIGN_DIRECTION.md`](design/DESIGN_DIRECTION.md).
+## QR pairing redevelopment (initial implementation)
 
-The Android layouts in this design pass preserve the existing ViewBinding IDs used by the Kotlin activities and adapters. A first GTK 4 desktop UI shell is now included under [`desktop/`](desktop/README.md). It targets Linux Mint/Ubuntu and XFCE sessions; the GTK shell is currently a presentation prototype with explicit empty states, not yet connected to the daemon. Run it with `python3 desktop/lwos_connect_desktop.py` after installing the GTK 4 PyGObject packages described in its README.
+The Android app can scan a one-time pairing invitation displayed by the Linux desktop app. The invitation includes the desktop LAN address and a random 256-bit bearer token, expires after 10 minutes, and is consumed after one successful pairing. Unsolicited PAIR_REQUEST messages are no longer auto-trusted by Android or Linux. Linux trusted device IDs persist under `~/.local/state/lwos-connect/`.
 
-This design pass does not claim that the currently unreliable transfer, notification, shortcut or Second Screen transports have been rebuilt. Those remain separate implementation workstreams.
+This is a pairing reliability milestone, not the final security architecture: current LAN messages are not end-to-end encrypted, and Bluetooth/USB QR pairing plus Android-to-Android initiation are future work.
+
+
+## QR pairing setup
+On Linux Mint/Ubuntu install `python3-gi`, `gir1.2-gtk-4.0`, `python3-qrcode`, and `python3-pil`, then run `bash desktop/install.sh`. Start the desktop service, open Devices, and display the pairing QR. On Android use Pair with QR code.
+
+
+## Build & Install from the Linux desktop app
+
+The desktop application includes a **Build & Install** page. The installer copies the Android Gradle project into `~/.local/share/lwos-connect/android-project`, so the desktop UI can run the project's Gradle wrapper without requiring the user to navigate to the source folder each time.
+
+Requirements for local builds:
+- Java JDK 17
+- Android SDK with Android platform 34 and build-tools
+- Network access for the first Gradle dependency download
+- Optional `android-tools-adb` for direct USB installation
+
+From the complete project root, run `bash desktop/install.sh`. In LWOS Connect, open **Build & Install**:
+- **Build debug APK** runs `./gradlew assembleDebug`.
+- **Export latest APK** copies the result to `~/Downloads/LWOS-Connect-debug.apk`.
+- **Build & install via ADB** builds first, then installs with `adb install -r` only when an authorised USB-debugging device is detected.
+
+ADB is optional; exporting the APK does not require a phone. This is a debug APK for testing, not a production release. See `desktop/BUILD_AND_INSTALL.md` for setup instructions.

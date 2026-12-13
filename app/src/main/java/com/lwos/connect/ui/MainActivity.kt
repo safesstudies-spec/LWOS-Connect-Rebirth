@@ -27,6 +27,9 @@ import com.lwos.connect.databinding.ActivityMainBinding
 import com.lwos.connect.model.DiscoveredDevice
 import com.lwos.connect.service.ContinuityService
 import com.lwos.connect.transport.ContinuityServer
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import org.json.JSONObject
 
 /**
  * Control screen for LWOS Connect.
@@ -85,12 +88,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@registerForActivityResult
+        try {
+            val payload = JSONObject(raw)
+            require(payload.optString("type") == "lwos-connect-pair") { "This QR code is not a LWOS Connect invitation." }
+            require(payload.optInt("version") == 1) { "Unsupported pairing QR version." }
+            val host = payload.getString("host")
+            val port = payload.optInt("port", ContinuityServer.DEFAULT_PORT)
+            val token = payload.getString("token")
+            require(host.isNotBlank() && port in 1..65535 && token.length >= 32) { "The pairing invitation is incomplete." }
+            val deviceId = payload.optString("deviceId", "linux-$host")
+            val deviceName = payload.optString("deviceName", "LWOS Computer")
+            val device = DiscoveredDevice(
+                deviceId = deviceId,
+                deviceName = deviceName,
+                deviceType = com.lwos.connect.model.DeviceType.PC,
+                linkType = com.lwos.connect.model.LinkType.LAN,
+                host = host,
+                port = port
+            )
+            val activeService = service ?: throw IllegalStateException("LWOS Connect service is not ready yet. Please wait a moment and scan again.")
+            activeService.pair(device, token)
+            binding.statusText.text = "Pairing request sent to $deviceName…"
+        } catch (e: Exception) {
+            Toast.makeText(this, "Invalid LWOS pairing QR: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             service = (binder as ContinuityService.LocalBinder).getService()
             isBound = true
 
             service?.onDeviceListChanged = { runOnUiThread { refreshDeviceList() } }
+            service?.onPairingStatus = { message -> runOnUiThread {
+                binding.statusText.text = message
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            } }
             service?.onHandoffReceived = { packet ->
                 runOnUiThread { appendActivityLog("Continue On from ${packet.sourceDeviceName}: ${packet.appDisplayName}") }
             }
@@ -129,6 +164,11 @@ class MainActivity : AppCompatActivity() {
         binding.deviceList.adapter = deviceAdapter
 
         binding.addManualDeviceButton.setOnClickListener { showManualDeviceDialog() }
+        binding.scanPairQrButton.setOnClickListener {
+            val options = ScanOptions().setPrompt("Scan the QR code shown by LWOS Connect on your computer")
+                .setBeepEnabled(false).setOrientationLocked(false)
+            qrScanLauncher.launch(options)
+        }
         binding.sendFileButton.setOnClickListener { filePickerLauncher.launch(arrayOf("*/*")) }
         binding.enableNotificationMirrorButton.setOnClickListener {
             service?.openNotificationAccessSettings()
@@ -275,17 +315,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onPairTapped(device: DiscoveredDevice) {
-        // Real pairing would generate + show a short code on both
-        // screens for the user to confirm matches. Stubbed here with a
-        // fixed code so the flow is end-to-end testable on two devices.
-        AlertDialog.Builder(this)
-            .setTitle("Pair with ${device.deviceName}")
-            .setMessage("Confirm the code 482913 matches on both devices, then pair.")
-            .setPositiveButton("Pair") { _, _ ->
-                service?.pair(device, pairingCode = "482913")
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        Toast.makeText(this, "Use Pair with QR code and scan the invitation shown on ${device.deviceName}.", Toast.LENGTH_LONG).show()
+        val options = ScanOptions().setPrompt("Scan the QR code shown by ${device.deviceName}")
+            .setBeepEnabled(false).setOrientationLocked(false)
+        qrScanLauncher.launch(options)
     }
 
     private fun onSendContinueOnTapped(device: DiscoveredDevice) {

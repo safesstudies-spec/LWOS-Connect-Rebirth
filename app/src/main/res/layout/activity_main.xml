@@ -113,6 +113,16 @@
                     app:cornerRadius="14dp"
                     app:icon="@android:drawable/ic_input_add"
                     app:iconTint="@color/lwos_ink" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/scanPairQrButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="48dp"
+                    android:layout_marginTop="8dp"
+                    android:text="Pair with QR code"
+                    android:textAllCaps="false"
+                    android:textColor="@color/lwos_text"
+                    app:backgroundTint="@color/lwos_surface_high"
+                    app:cornerRadius="14dp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

@@ -11,11 +11,8 @@ for file transfer.
 What's implemented here:
   - Continue On handoffs (prints what it received; see APP_HANDLERS to
     wire up a real app)
-  - Mutual pairing (see handle_pair_request / handle_pair_response — this
-    mirrors a real bug fix made on the Android side: pairing only works
-    both ways if BOTH sides proactively connect back out and send their
-    own identity, since every message here is a short-lived
-    connect/send/close, not a request-that-waits-for-a-reply)
+  - QR pairing (a random, one-time token in a locally displayed QR
+    invitation; unsolicited requests are rejected)
   - Universal Clipboard: applies an incoming CLIPBOARD_SYNC to the Linux
     clipboard via xclip/xsel
   - Notification mirroring: prints incoming NOTIFICATION_MIRROR messages
@@ -45,12 +42,11 @@ What's implemented here:
 
 What's still a stub / known simplification, worth knowing before
 assuming something is broken instead of just not built yet:
-  - No mDNS advertising on the LAN yet (phones currently need "Add
-    device manually" with this machine's IP — see the Android app).
-  - Trust is a plain in-memory set — resets every time this script
-    restarts, and this machine's own "device id" is just its hostname,
-    which is a fine simplification on a home LAN but isn't a real
-    cryptographic identity.
+  - mDNS advertising is optional and requires the `zeroconf` package.
+  - Trusted device IDs persist locally, but the hostname-based device
+    identity is not a cryptographic identity.
+  - QR pairing uses a one-time bearer token; the TCP channel is not yet
+    end-to-end encrypted, so this is not the final security design.
   - Clipboard/notifications are one-directional (phone -> PC only for
     now); PC -> phone is a natural next step using the same send_message
     helper below.
@@ -92,6 +88,8 @@ LAN auto-discovery additionally needs zeroconf:
 
 import json
 import os
+import hmac
+import secrets
 import platform
 import re
 import shutil
@@ -120,22 +118,65 @@ BLUETOOTH_SERVICE_NAME = "LWOSConnectControl"
 # This machine's own identity on the continuity protocol. Using the
 # hostname is a deliberate simplification — good enough to be stable
 # across restarts on a personal LAN, not a real security identity.
-LOCAL_DEVICE_ID = platform.node() or "lwos-desktop"
 LOCAL_DEVICE_NAME = platform.node() or "LWOS Desktop"
 LOCAL_DEVICE_TYPE = "PC"
 
 
-# --- Trust store (in-memory stand-in for TrustStore.kt) ---------------------
+# --- Persistent local trust store ------------------------------------------
+
+STATE_DIR = Path.home() / ".local" / "state" / "lwos-connect"
+IDENTITY_FILE = STATE_DIR / "device-id"
+TRUST_FILE = STATE_DIR / "trusted-devices.json"
+
+
+def load_or_create_device_id() -> str:
+    """Use a persistent random identity instead of the mutable hostname."""
+    try:
+        existing = IDENTITY_FILE.read_text(encoding="utf-8").strip()
+        if len(existing) >= 24:
+            return existing
+    except OSError:
+        pass
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    identity = "lwos-pc-" + secrets.token_urlsafe(24)
+    tmp = IDENTITY_FILE.with_suffix(".tmp")
+    tmp.write_text(identity, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(IDENTITY_FILE)
+    return identity
+
+
+LOCAL_DEVICE_ID = load_or_create_device_id()
+PAIRING_FILE = STATE_DIR / "pairing-invitation.json"
+PAIRING_REFRESH_FILE = STATE_DIR / "pairing-refresh.request"
+PAIRING_TOKEN_TTL_SECONDS = 600
+PAIRING_TOKEN = secrets.token_urlsafe(32)
+PAIRING_TOKEN_CREATED_AT = time.time()
+PAIRING_LOCK = threading.RLock()
+PAIRING_PENDING: Dict[str, dict] = {}
+PAIRING_CONFIRM_TTL_SECONDS = 90
 
 @dataclass
 class TrustStore:
     trusted_device_ids: set = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        try:
+            data = json.loads(TRUST_FILE.read_text(encoding="utf-8"))
+            self.trusted_device_ids.update(str(x) for x in data if isinstance(x, str))
+        except (OSError, ValueError, TypeError):
+            pass
 
     def is_trusted(self, device_id: str) -> bool:
         return device_id in self.trusted_device_ids
 
     def trust(self, device_id: str) -> None:
         self.trusted_device_ids.add(device_id)
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = TRUST_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sorted(self.trusted_device_ids), indent=2), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(TRUST_FILE)
 
 
 trust_store = TrustStore()
@@ -194,40 +235,68 @@ def handle_handoff(packet: dict) -> None:
         print(f"  -> No handler registered for appId={app_id}; stateBlob={packet.get('stateBlob')}")
 
 
-# --- Pairing (mutual) ------------------------------------------------------
+# --- One-time QR pairing --------------------------------------------------
 
 def handle_pair_request(message: dict, reply: Callable[[dict], None]) -> None:
-    device_id = message.get("deviceId", "")
-    device_name = message.get("deviceName", device_id)
-    code = message.get("pairingCode", "")
+    """Validate and consume the QR token, but do not trust the phone yet.
 
-    # Auto-accept: the pairing *code* shown on both screens is the only
-    # human verification step in this first pass — see README for the
-    # "real confirmation dialog" item on the roadmap.
-    print(f"[pairing] {device_name} ({device_id}) wants to pair with code {code} — auto-accepting")
-    trust_store.trust(device_id)
-    known_device_names[device_id] = device_name
-
-    # Pairing only becomes MUTUAL if we send our own identity back. How
-    # that actually happens depends on the transport, which is exactly
-    # why this takes a `reply` callback instead of doing the sending
-    # itself: over LAN, the requester already closed the connection it
-    # used to reach us (every LAN message is connect/send/close, not a
-    # request that waits for a reply on the same socket), so `reply`
-    # opens a brand new outbound connection back. Over Bluetooth, the
-    # RFCOMM socket is already open and bidirectional, so `reply` just
-    # writes straight back down it — see handle_bluetooth_connection.
-    # Skipping this step entirely is exactly the bug that made pairing
-    # look broken on the Android side: one device would trust the
-    # other, but not vice versa.
+    Trust is committed only after Android receives this response and sends
+    PAIR_CONFIRM. This avoids saving a one-sided pairing when the response
+    cannot be delivered.
+    """
+    global PAIRING_TOKEN
+    device_id = str(message.get("deviceId", ""))
+    device_name = str(message.get("deviceName", device_id))
+    supplied_token = message.get("pairingToken", "")
+    session_id = secrets.token_urlsafe(24)
+    now = time.time()
+    with PAIRING_LOCK:
+        token_live = PAIRING_TOKEN is not None and (now - PAIRING_TOKEN_CREATED_AT) <= PAIRING_TOKEN_TTL_SECONDS
+        token_matches = isinstance(supplied_token, str) and PAIRING_TOKEN is not None and hmac.compare_digest(supplied_token, PAIRING_TOKEN)
+        if not device_id or not token_live or not token_matches:
+            print(f"[pairing] Rejected invalid, expired, or reused invitation from {device_name} ({device_id or 'unknown'})")
+            reply({"type": "PAIR_RESPONSE", "accepted": False, "reason": "Invitation is invalid, expired, or already used."})
+            return
+        PAIRING_TOKEN = None  # atomic single-use consumption
+        PAIRING_PENDING[session_id] = {
+            "deviceId": device_id, "deviceName": device_name,
+            "deviceType": str(message.get("deviceType", "PHONE")),
+            "expiresAt": now + PAIRING_CONFIRM_TTL_SECONDS,
+        }
+    PAIRING_FILE.unlink(missing_ok=True)
     response = {
-        "type": "PAIR_RESPONSE",
-        "deviceId": LOCAL_DEVICE_ID,
-        "deviceName": LOCAL_DEVICE_NAME,
-        "deviceType": LOCAL_DEVICE_TYPE,
-        "accepted": True,
+        "type": "PAIR_RESPONSE", "accepted": True,
+        "deviceId": LOCAL_DEVICE_ID, "deviceName": LOCAL_DEVICE_NAME,
+        "deviceType": LOCAL_DEVICE_TYPE, "pairingSessionId": session_id,
     }
-    reply(response)
+    delivered = reply(response)
+    if delivered is False:
+        with PAIRING_LOCK:
+            PAIRING_PENDING.pop(session_id, None)
+        print(f"[pairing] Could not deliver PAIR_RESPONSE to {device_name}; no trust was saved.")
+        return
+    print(f"[pairing] Invitation validated for {device_name}; waiting for PAIR_CONFIRM.")
+
+
+def handle_pair_confirm(message: dict, reply: Callable[[dict], None]) -> None:
+    session_id = str(message.get("pairingSessionId", ""))
+    with PAIRING_LOCK:
+        pending = PAIRING_PENDING.pop(session_id, None)
+    if not pending or pending["expiresAt"] < time.time():
+        reply({"type": "PAIR_COMPLETE", "accepted": False, "reason": "Pairing confirmation expired. Scan a fresh QR code."})
+        print("[pairing] Rejected missing or expired confirmation session.")
+        return
+    device_id = str(message.get("deviceId", ""))
+    if device_id != pending["deviceId"]:
+        reply({"type": "PAIR_COMPLETE", "accepted": False, "reason": "Device identity did not match the pairing request."})
+        print("[pairing] Rejected confirmation with mismatched device identity.")
+        return
+    trust_store.trust(device_id)
+    known_device_names[device_id] = pending["deviceName"]
+    reply({"type": "PAIR_COMPLETE", "accepted": True, "deviceId": LOCAL_DEVICE_ID,
+           "deviceName": LOCAL_DEVICE_NAME, "deviceType": LOCAL_DEVICE_TYPE,
+           "pairingSessionId": session_id})
+    print(f"[pairing] Confirmed and trusted {pending['deviceName']} ({device_id}).")
 
 
 def handle_pair_response(message: dict) -> None:
@@ -342,6 +411,8 @@ def dispatch_continuity_message(message: dict, peer_label: str, reply: Callable[
             handle_handoff(packet)
     elif msg_type == "PAIR_REQUEST":
         handle_pair_request(message, reply)
+    elif msg_type == "PAIR_CONFIRM":
+        handle_pair_confirm(message, reply)
     elif msg_type == "PAIR_RESPONSE":
         handle_pair_response(message)
     elif msg_type == "CLIPBOARD_SYNC":
@@ -360,8 +431,8 @@ class ContinuityHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         peer = self.client_address[0]
 
-        def reply(response: dict) -> None:
-            send_message(peer, CONTINUITY_PORT, response)
+        def reply(response: dict) -> bool:
+            return send_message(peer, CONTINUITY_PORT, response)
 
         for raw_line in self.rfile:
             line = raw_line.decode("utf-8").strip()
@@ -639,11 +710,13 @@ def run_adb_reverse_loop(poll_seconds: float = 3.0) -> None:
 def handle_bluetooth_connection(client_sock, address: str) -> None:
     print(f"[bluetooth] Connected: {address}")
 
-    def reply(response: dict) -> None:
+    def reply(response: dict) -> bool:
         try:
             client_sock.send((json.dumps(response) + "\n").encode("utf-8"))
+            return True
         except OSError as e:
             print(f"[bluetooth] Could not reply to {address}: {e}")
+            return False
 
     # Manual buffer-and-split instead of makefile()/a line reader: PyBluez's
     # BluetoothSocket is a thin wrapper around the real RFCOMM file
@@ -736,21 +809,105 @@ def run_bluetooth_continuity_server() -> None:
 # steps for exactly what "it's working" should look like.
 
 def _get_local_lan_ip() -> Optional[str]:
+    """Select a usable IPv4 address, preferring the OS default-route interface.
+
+    Avoid loopback, link-local and container-only addresses. The route probe
+    is local-only (UDP connect sends no payload); interface enumeration is a
+    fallback for hotspots and machines with unusual routing tables.
     """
-    Best-effort "what's this machine's LAN-facing IP" — the same
-    well-known trick used all over: opening a UDP "connection" to a
-    public address doesn't actually send a packet (UDP has no
-    handshake), it just asks the OS which local interface/IP it WOULD
-    use to reach that destination — which for a normal single-NIC
-    desktop on a home network is exactly the Wi-Fi/Ethernet IP a phone
-    needs to connect back to.
-    """
+    candidates = []
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect(("8.8.8.8", 80))
-            return probe.getsockname()[0]
+            probe.connect(("1.1.1.1", 53))
+            preferred = probe.getsockname()[0]
+            if preferred and not preferred.startswith(("127.", "169.254.")):
+                return preferred
     except OSError:
-        return None
+        pass
+    # Prefer the interface in the default route even when a hotspot has no
+    # internet access and the UDP route probe above cannot select a source.
+    try:
+        route = subprocess.run(["ip", "-4", "route", "show", "default"],
+                               text=True, capture_output=True, timeout=3, check=False).stdout
+        default_dev = None
+        for line in route.splitlines():
+            parts = line.split()
+            if "dev" in parts:
+                default_dev = parts[parts.index("dev") + 1]
+                break
+        if default_dev:
+            preferred_result = subprocess.run(
+                ["ip", "-o", "-4", "addr", "show", "dev", default_dev, "scope", "global"],
+                text=True, capture_output=True, timeout=3, check=False)
+            for line in preferred_result.stdout.splitlines():
+                parts = line.split()
+                if "inet" in parts:
+                    addr = parts[parts.index("inet") + 1].split("/", 1)[0]
+                    if not addr.startswith(("127.", "169.254.")):
+                        return addr
+        result = subprocess.run(["ip", "-o", "-4", "addr", "show", "scope", "global"],
+                                text=True, capture_output=True, timeout=3, check=False)
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if "inet" in parts:
+                addr = parts[parts.index("inet") + 1].split("/", 1)[0]
+                if not addr.startswith(("127.", "169.254.")):
+                    candidates.append(addr)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    # Prefer private LAN ranges and stable interface order from `ip`.
+    for prefix in ("192.168.", "10.", "172."):
+        for addr in candidates:
+            if addr.startswith(prefix):
+                return addr
+    return candidates[0] if candidates else None
+
+
+def refresh_pairing_invitation() -> bool:
+    """Rotate the one-time token and atomically publish a fresh invitation."""
+    global PAIRING_TOKEN, PAIRING_TOKEN_CREATED_AT
+    with PAIRING_LOCK:
+        PAIRING_TOKEN = secrets.token_urlsafe(32)
+        PAIRING_TOKEN_CREATED_AT = time.time()
+        PAIRING_PENDING.clear()
+    write_pairing_invitation()
+    return PAIRING_FILE.exists()
+
+
+def watch_pairing_refresh_requests() -> None:
+    """Allow the desktop QR window to request a fresh token without daemon restart."""
+    while True:
+        try:
+            if PAIRING_REFRESH_FILE.exists():
+                PAIRING_REFRESH_FILE.unlink(missing_ok=True)
+                refresh_pairing_invitation()
+        except OSError as exc:
+            print(f"[pairing] Could not refresh invitation: {exc}")
+        time.sleep(0.5)
+
+
+def write_pairing_invitation() -> None:
+    """Write a short-lived one-time QR payload for the Linux desktop UI."""
+    ip = _get_local_lan_ip()
+    if not ip:
+        print("[pairing] No LAN address available; QR pairing cannot start until this computer joins a network.")
+        return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "type": "lwos-connect-pair",
+        "version": 1,
+        "host": ip,
+        "port": CONTINUITY_PORT,
+        "deviceId": LOCAL_DEVICE_ID,
+        "deviceName": LOCAL_DEVICE_NAME,
+        "token": PAIRING_TOKEN,
+        "expiresAt": int(PAIRING_TOKEN_CREATED_AT + PAIRING_TOKEN_TTL_SECONDS),
+    }
+    tmp = PAIRING_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(PAIRING_FILE)
+    print(f"[pairing] One-time QR invitation prepared for {LOCAL_DEVICE_NAME} at {ip}:{CONTINUITY_PORT} (valid for 10 minutes).")
 
 
 def run_mdns_advertisement() -> None:
@@ -805,6 +962,8 @@ def run_mdns_advertisement() -> None:
 # --- Entry point -------------------------------------------------------------
 
 def run(port: int = CONTINUITY_PORT) -> None:
+    write_pairing_invitation()
+    threading.Thread(target=watch_pairing_refresh_requests, daemon=True).start()
     threading.Thread(target=run_file_transfer_server, daemon=True).start()
     threading.Thread(target=run_second_screen_server, daemon=True).start()
     threading.Thread(target=run_adb_reverse_loop, daemon=True).start()

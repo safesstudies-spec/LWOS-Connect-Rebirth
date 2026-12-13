@@ -1,31 +1,24 @@
-# LWOS Connect — Linux desktop UI prototype
+# LWOS Connect Desktop — pairing-first build
 
-This is the first GTK 4 desktop interface for LWOS Connect. It targets Linux Mint/Ubuntu and XFCE-friendly environments. It does not require GNOME Shell.
+Linux desktop control centre plus one-time QR pairing for the Android app.
 
-## Requirements
+## Install on Linux Mint / Ubuntu / LWOS Beta
 
-- Python 3.10+
-- GTK 4
-- PyGObject (`python3-gi` and GTK 4 introspection bindings)
-
-On Linux Mint/Ubuntu, install the system packages:
+Keep the `desktop/` and `daemon/` folders together in the project root, then run:
 
 ```bash
-sudo apt install python3-gi gir1.2-gtk-4.0
+sudo apt update
+sudo apt install python3-gi gir1.2-gtk-4.0 python3-qrcode python3-pil
+bash desktop/install.sh
 ```
 
-Run from the repository root:
+Open **LWOS Connect**, start the service, open **Devices**, then choose **Show one-time pairing QR**. On Android, choose **Pair with QR code** and scan the invitation.
 
-```bash
-python3 desktop/lwos_connect_desktop.py
-```
+The invitation is random, valid for 10 minutes, and consumed after one successful pairing. The Linux daemon stores trusted device IDs in `~/.local/state/lwos-connect/trusted-devices.json`; the invitation file is private to the current user. Restart the service to create a new invitation after use or expiry.
 
-## Current scope
+## Current limitations
 
-The window is a UI prototype with Overview, Devices, Files, Notifications, Second Screen, Shortcuts and Settings pages. Empty states and sample counts are deliberate. No page currently claims that a device is connected or that a transfer has completed.
-
-The existing `daemon/lwos_continuity_daemon.py` remains separate and unchanged. The next integration task is a small client/adapter that consumes the daemon's actual discovery and control protocol, then updates GTK models on the main thread. Avoid embedding socket and file-transfer logic directly in widget callbacks.
-
-## Design
-
-The desktop uses LWOS Aurora tokens: ink/navy foundation, raised slate surfaces, cyan primary actions, blue/violet supporting accents, thin outlines and restrained rounded corners. It uses a persistent navigation rail and desktop-density spacing while matching Android's naming and colour vocabulary.
+- QR pairing currently supports Android phone/tablet → Linux desktop as the initiating direction.
+- Both devices must be on a network where the phone can reach the computer's TCP port 59213.
+- Bluetooth and USB/ADB pairing are not part of this QR pairing milestone.
+- The existing message transport is still plain TCP on the local network. The one-time QR token prevents unsolicited pairing but does not replace end-to-end encryption or a cryptographic device identity. Do not expose the daemon to untrusted networks.

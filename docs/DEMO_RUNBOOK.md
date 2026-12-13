@@ -55,7 +55,7 @@ Devices (Android 13+) or Location (Android 12).
 
 ---
 
-## Demo 1 — Mutual pairing + clipboard + file transfer
+## Demo 1 — QR pairing + clipboard + file transfer
 
 1. Make sure phone and laptop are on the same Wi-Fi (or connect the
    phone to the laptop's hotspot).
@@ -63,21 +63,16 @@ Devices (Android 13+) or Location (Android 12).
    **Nearby devices** within a few seconds (if it doesn't, use **Add
    device manually (by IP)** — find the laptop's IP with `ip addr` in
    its terminal).
-3. Tap the laptop's entry. A dialog shows a pairing code (`482913`,
-   fixed for this demo build — see README for why). Confirm the same
-   code is in the daemon's terminal expectation and tap **Pair**.
-4. Watch the daemon's terminal: you should see
-   `[pairing] <your phone> (...) wants to pair with code 482913 — auto-accepting`
-   immediately followed by it dialing back out and your phone's app
-   showing the laptop as trusted too — that "dial back out" step is
-   the actual bug fix this project made (pairing used to be one-way).
-5. **Clipboard**: with LWOS Connect open and in the foreground on the
+3. In the Linux desktop app, open **Devices** and choose **Show one-time pairing QR**.
+4. In the Android app, tap **Pair with QR code** and scan the QR displayed on the laptop. The invitation is valid for 10 minutes and can be used once.
+5. The Linux daemon log should report that the QR invitation was verified. The Android app should then show the Linux device as trusted. If the invitation expires or has already been used, restart the desktop service to create a fresh one.
+6. **Clipboard**: with LWOS Connect open and in the foreground on the
    phone, copy some text (anywhere — a browser address bar, a notes
    app, even inside LWOS Connect). Within a second or two it should
    land on the laptop's system clipboard — paste anywhere on the
    laptop to confirm. The daemon's terminal also logs
    `[clipboard] From <phone>: '...'`.
-6. **File transfer**: tap **Send file to device**, pick any real file
+7. **File transfer**: tap **Send file to device**, pick any real file
    (a photo works well since you can eyeball that it's genuinely the
    same image afterward), choose the laptop. Confirm it lands in
    `~/LWOSReceived/` on the laptop, and that it opens correctly /
